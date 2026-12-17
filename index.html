@@ -19,7 +19,6 @@
     padding: 20px;
   }
 
-  /* Снежинки */
   .snow {
     position: fixed;
     top: -10px;
@@ -32,7 +31,6 @@
   }
   @keyframes fall { to { transform: translateY(105vh) rotate(360deg); } }
 
-  /* Кнопка музыки */
   .music-btn {
     position: fixed;
     top: 20px;
@@ -61,7 +59,6 @@
     box-shadow: 0 0 20px rgba(80, 220, 120, 0.6), 0 4px 16px rgba(0,0,0,0.4);
   }
 
-  /* Ползунок громкости */
   .volume-wrap {
     position: fixed;
     top: 20px;
@@ -120,7 +117,6 @@
     user-select: none;
   }
 
-  /* Конверт */
   .envelope-wrap {
     position: relative;
     width: min(520px, 92vw);
@@ -219,7 +215,6 @@
   @keyframes pulse { 50% { opacity: 0.4; } }
   .envelope-wrap.open .hint { opacity: 0; animation: none; transition: opacity 0.3s; }
 
-  /* Письмо */
   .letter {
     position: fixed;
     left: 50%;
@@ -353,7 +348,7 @@
       <a href="https://ozon.ru/t/uK1CFVX" target="_blank" rel="noopener">
         🖱️ AJAZZ AJ159 APEX — открыть
       </a>
-      <small>ПВЗ Озона - Дамбовская 29к1 </small>
+      <small>ПВЗ ОЗОНА Дамбовская 29к1</small>
     </div>
   </div>
 
@@ -377,7 +372,8 @@ for (let i = 0; i < 40; i++) {
 
 /* ---------- Jingle Bells (Web Audio API) ---------- */
 let audioCtx = null;
-let masterGain = null;
+let volumeGain = null;   // единственная шина громкости
+let loopGain = null;     // «контейнер» для нот текущего куплета
 let isPlaying = false;
 let loopTimer = null;
 
@@ -412,20 +408,43 @@ const FREQS = {
 };
 
 const BEAT_DUR = 0.42;    // ~140 BPM
-const MASTER_VOL = 0.055; // базовая громкость (снижена ~35% от прежней)
+const MAX_VOL = 0.16;     // максимальная громкость (при ползунке 100%)
+
+const volumeWrap   = document.getElementById('volumeWrap');
+const volumeSlider = document.getElementById('volumeSlider');
+
+function currentTargetVolume() {
+  return (Number(volumeSlider.value) / 100) * MAX_VOL;
+}
 
 function initAudio() {
   if (!audioCtx) {
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    masterGain = audioCtx.createGain();
-    masterGain.gain.value = 0;
-    masterGain.connect(audioCtx.destination);
+    volumeGain = audioCtx.createGain();
+    volumeGain.gain.value = 0;   // стартуем с 0, чтобы был fade in
+    volumeGain.connect(audioCtx.destination);
   }
   if (audioCtx.state === 'suspended') audioCtx.resume();
 }
 
-function playNote(freq, startTime, duration) {
-  const osc = audioCtx.createOscillator();
+/* Гасим и отключаем текущий контейнер нот — никаких «зависших» нот */
+function killLoop() {
+  if (!loopGain) return;
+  const g = loopGain;
+  loopGain = null;
+  try {
+    g.gain.cancelScheduledValues(audioCtx.currentTime);
+    g.gain.setValueAtTime(g.gain.value, audioCtx.currentTime);
+    g.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 0.05);
+  } catch (e) { /* ignore */ }
+  // Отключаем через 100 мс — заведомо после затухания
+  setTimeout(() => {
+    try { g.disconnect(); } catch (e) { /* ignore */ }
+  }, 100);
+}
+
+function playNote(freq, startTime, duration, destGain) {
+  const osc  = audioCtx.createOscillator();
   const gain = audioCtx.createGain();
 
   osc.type = 'triangle';
@@ -437,7 +456,7 @@ function playNote(freq, startTime, duration) {
   gain.gain.exponentialRampToValueAtTime(0.001, startTime + duration * 0.95);
 
   osc.connect(gain);
-  gain.connect(masterGain);
+  gain.connect(destGain);
 
   osc.start(startTime);
   osc.stop(startTime + duration + 0.05);
@@ -446,12 +465,21 @@ function playNote(freq, startTime, duration) {
 function playLoop() {
   if (!isPlaying) return;
 
+  // Убиваем предыдущий «куплет», если он ещё висит
+  killLoop();
+
+  // Создаём свежий контейнер для ЭТОГО куплета
+  const thisLoopGain = audioCtx.createGain();
+  thisLoopGain.gain.value = 1;
+  thisLoopGain.connect(volumeGain);
+  loopGain = thisLoopGain;
+
   let t = audioCtx.currentTime + 0.08;
   const start = t;
 
   for (const [note, beats] of melody) {
     const dur = beats * BEAT_DUR;
-    playNote(FREQS[note], t, dur);
+    playNote(FREQS[note], t, dur, thisLoopGain);
     t += dur;
   }
 
@@ -461,20 +489,18 @@ function playLoop() {
   }, totalMs + 700);
 }
 
-/* Текущая целевая громкость с учётом ползунка */
-function currentTargetVolume() {
-  const pct = Number(volumeSlider.value);        // 0..100
-  return (pct / 100) * MASTER_VOL * 2.86;        // 35% → MASTER_VOL
-}
-
 function startMusic() {
   initAudio();
   if (isPlaying) return;
   isPlaying = true;
-  const target = currentTargetVolume();
-  masterGain.gain.cancelScheduledValues(audioCtx.currentTime);
-  masterGain.gain.setValueAtTime(0, audioCtx.currentTime);
-  masterGain.gain.linearRampToValueAtTime(target, audioCtx.currentTime + 0.3);
+
+  // Плавное появление (fade in)
+  volumeGain.gain.setTargetAtTime(
+    currentTargetVolume(),
+    audioCtx.currentTime,
+    0.1   // τ ≈ 0.1 c → ~0.3 c до 95%
+  );
+
   playLoop();
   updateMusicBtn();
 }
@@ -482,15 +508,19 @@ function startMusic() {
 function stopMusic() {
   isPlaying = false;
   if (loopTimer) { clearTimeout(loopTimer); loopTimer = null; }
-  if (masterGain && audioCtx) {
-    masterGain.gain.cancelScheduledValues(audioCtx.currentTime);
-    masterGain.gain.setValueAtTime(masterGain.gain.value, audioCtx.currentTime);
-    masterGain.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 0.25);
+
+  // 1) Убиваем все запланированные ноты — это главное лекарство от наложения
+  killLoop();
+
+  // 2) Плавно уводим общую громкость в 0 (для мягкого рестарта)
+  if (volumeGain && audioCtx) {
+    volumeGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.08);
   }
+
   updateMusicBtn();
 }
 
-const musicBtn = document.getElementById('musicBtn');
+const musicBtn  = document.getElementById('musicBtn');
 const musicIcon = document.getElementById('musicIcon');
 
 function updateMusicBtn() {
@@ -504,16 +534,17 @@ function updateMusicBtn() {
 }
 
 /* ---------- Управление громкостью ---------- */
-const volumeWrap   = document.getElementById('volumeWrap');
-const volumeSlider = document.getElementById('volumeSlider');
-
 function applyVolume() {
   const pct = Number(volumeSlider.value);
   volumeSlider.style.setProperty('--val', pct + '%');
-  if (masterGain && audioCtx && isPlaying) {
-    const target = currentTargetVolume();
-    masterGain.gain.cancelScheduledValues(audioCtx.currentTime);
-    masterGain.gain.setValueAtTime(target, audioCtx.currentTime);
+
+  if (volumeGain && audioCtx && isPlaying) {
+    // Меняем громкость плавно. Никаких cancelScheduledValues — просто новый target.
+    volumeGain.gain.setTargetAtTime(
+      currentTargetVolume(),
+      audioCtx.currentTime,
+      0.03
+    );
   }
 }
 
@@ -530,10 +561,8 @@ volumeSlider.addEventListener('input', () => {
   showVolume();
 });
 
-// Инициализация визуальной шкалы
-applyVolume();
+applyVolume();   // визуальная шкала при старте
 
-// Показ ползунка при наведении/клике на кнопку музыки
 musicBtn.addEventListener('mouseenter', showVolume);
 musicBtn.addEventListener('click', showVolume);
 volumeWrap.addEventListener('mouseenter', () => {
@@ -564,7 +593,10 @@ env.addEventListener('click', (e) => {
 });
 
 document.addEventListener('click', (e) => {
-  if (env.classList.contains('open') && !e.target.closest('.letter')) {
+  if (env.classList.contains('open') &&
+      !e.target.closest('.letter') &&
+      !e.target.closest('.volume-wrap') &&
+      !e.target.closest('.music-btn')) {
     env.classList.remove('open');
   }
 });
